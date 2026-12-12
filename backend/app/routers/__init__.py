@@ -3,4 +3,6 @@ from __future__ import annotations
 
 from app.routers import resource, pipeline
 
-ROUTERS = [resource, pipeline]
+# 固定的 /api/pipeline/* 路由必须先于资源路由注册，
+# 否则会被 /api/{module}/{entry_id} 抢先匹配。
+ROUTERS = [pipeline, resource]

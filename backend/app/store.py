@@ -32,16 +32,39 @@ class Store:
 
     @contextmanager
     def edit(self, module):
+        """单模块写事务。保留原有调用方式。"""
+        with self.edit_many(module):
+            yield
+
+    @contextmanager
+    def edit_many(self, *modules):
+        """在同一个 SQLite 事务内写入多个模块。
+
+        校验报告、异常明细、发布回执和任务进度必须一起可见或一起不可见：
+        发布中途中断时，不能留下“报告存在但明细只写了一半”的中间状态。
+        各模块仍然各自持久化（modules 表按模块分别存储），只是共享同一个提交点。
+        已在事务中时复用外层事务，避免在同一个进程里重复 BEGIN IMMEDIATE 造成锁等待。
+        """
+        modules = tuple(dict.fromkeys(modules))
+        active = self.active.get()
+        if active is not None:
+            db, records = active
+            for module in modules:
+                records.setdefault(module, self.read(db, module))
+            yield records
+            return
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            records = {module: self.read(db, module) for module in modules}
+            token = self.active.set((db, records))
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield records
+                for module in modules:
+                    db.execute(
+                        "INSERT INTO modules(name,records) VALUES (?,?) "
+                        "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                        (module, json.dumps(records[module], ensure_ascii=False)),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -58,8 +81,8 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, records = active
+            return records[module] if module in records else self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 

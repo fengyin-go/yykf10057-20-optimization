@@ -9,6 +9,7 @@ from app.services.task import TaskService
 from app.services.claim import ClaimService
 from app.services.report import ReportService
 from app.services.anomaly import AnomalyService
+from app.services.receipt import ReceiptService
 from app.services.retry import RetryService
 from app.services.quarantine import QuarantineService
 from app.services.replay import ReplayService
@@ -31,6 +32,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "claim": ClaimService(),
     "report": ReportService(),
     "anomaly": AnomalyService(),
+    "receipt": ReceiptService(),
     "retry": RetryService(),
     "quarantine": QuarantineService(),
     "replay": ReplayService(),

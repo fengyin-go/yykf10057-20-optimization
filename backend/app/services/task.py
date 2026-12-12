@@ -25,7 +25,15 @@ class TaskService(BaseModuleService):
         if entry is None:
             return {"task_id": task_id, "found": False}
         claims = [r for r in store.rows("claim") if str(r.get("任务编号")) == str(task_id)]
-        reports = [r for r in store.rows("report") if str(r.get("任务编号")) == str(task_id)]
+        # 发布中的报告尚未完整，快照里不暴露半成品。
+        reports = [
+            r for r in store.rows("report")
+            if str(r.get("任务编号")) == str(task_id) and r.get("status") != "发布中"
+        ]
+        receipts = [
+            r for r in store.rows("receipt")
+            if str(r.get("任务编号")) == str(task_id)
+        ]
         anomalies = []
         for rpt in reports:
             rpt_id = rpt.get("id")
@@ -34,7 +42,9 @@ class TaskService(BaseModuleService):
                 if str(a.get("报告编号")) == str(rpt_id)
             )
         progress = next(
-            (p for p in store.rows("progress") if str(p.get("任务编号")) == str(task_id)), None
+            (p for p in reversed(store.rows("progress"))
+             if str(p.get("任务编号")) == str(task_id)),
+            None,
         )
         quarantines = [
             q for q in store.rows("quarantine") if str(q.get("任务编号")) == str(task_id)
@@ -43,6 +53,7 @@ class TaskService(BaseModuleService):
             "task": entry,
             "claims": claims,
             "reports": reports,
+            "receipts": receipts,
             "anomaly_count": len(anomalies),
             "anomalies": anomalies,
             "progress": progress,
@@ -56,11 +67,10 @@ class TaskService(BaseModuleService):
         if entry is None:
             return {"ok": False, "message": f"任务 {task_id} 不存在"}
         with store.edit(self.MODULE):
-            entry["pending"] = False
-            # 在附注中记录执行信息
             rows = store.rows(self.MODULE)
             for row in rows:
                 if row.get("id") == task_id:
-                    row["附注"] = f"管道已执行"
+                    row["pending"] = False
+                    row["附注"] = "管道已执行"
                     return {"ok": True, "task": row}
         return {"ok": False, "message": "标记失败"}

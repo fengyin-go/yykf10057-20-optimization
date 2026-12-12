@@ -55,7 +55,8 @@ def export_entries(
         if key in service.LIST_FIELDS and value.strip()
     }
     items, _ = service.list_entries(
-        filters=filters, keyword=keyword, status=status, page=1, size=1_000_000)
+        filters=filters, keyword=keyword, status=status, page=1, size=1_000_000,
+        for_export=True)
     output = io.StringIO()
     output.write("\ufeff")
     writer = csv.writer(output, lineterminator="\n")
@@ -76,7 +77,7 @@ def export_entries(
 @router.get("/{module}/{entry_id}", response_model=dict)
 def get_entry(module: str, entry_id: int) -> dict[str, Any]:
     service = require_service(module)
-    entry = service.get_entry(entry_id)
+    entry = service.get_visible_entry(entry_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"{service.ENTITY} {entry_id} 不存在或已归档")
     return entry

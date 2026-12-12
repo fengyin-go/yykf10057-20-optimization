@@ -24,8 +24,9 @@ class BaseModuleService:
         status: str | None = None,
         page: int = 1,
         size: int = 20,
+        for_export: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
-        rows = list(store.rows(self.MODULE))
+        rows = self.visible_rows(list(store.rows(self.MODULE)), for_export=for_export)
         for field, expected in (filters or {}).items():
             if field in self.LIST_FIELDS:
                 rows = [
@@ -41,8 +42,23 @@ class BaseModuleService:
         start = (page - 1) * size
         return rows[start:start + size], total
 
+    def visible_rows(
+        self, rows: list[dict[str, Any]], *, for_export: bool = False
+    ) -> list[dict[str, Any]]:
+        """模块可覆盖：哪些记录对查询或导出可见。默认全部可见。"""
+        return rows
+
     def get_entry(self, entry_id: int) -> dict[str, Any] | None:
         return store.find(self.MODULE, entry_id)
+
+    def get_visible_entry(self, entry_id: int) -> dict[str, Any] | None:
+        """按 id 查询；返回 None 表示不存在或当前不可见（如未发布完整）。"""
+        entry = self.get_entry(entry_id)
+        if entry is None:
+            return None
+        return next(
+            (row for row in self.visible_rows([entry]) if row is not None), None
+        )
 
     def create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
         with store.edit(self.MODULE):

@@ -257,8 +257,43 @@ class AnomalyInput(Intake):
     )
 
 
+class ReceiptInput(Intake):
+    '规则管理员在校验报告发布回执中核对发布请求编号和任务编号，由负责人执行确认回执。'
+    field_1: str = Field(
+        alias='发布请求编号',
+        min_length=1,
+    )
+    field_2: str = Field(
+        alias='任务编号',
+        min_length=1,
+    )
+    field_3: str | None = Field(
+        alias='数据集编号',
+        default=None,
+    )
+    field_4: str | None = Field(
+        alias='规则集编号',
+        default=None,
+    )
+    field_5: str | None = Field(
+        alias='登记编号',
+        default=None,
+    )
+    field_6: str | None = Field(
+        alias='负责人',
+        default=None,
+    )
+    field_7: str | None = Field(
+        alias='生效版本',
+        default=None,
+    )
+    field_8: str | None = Field(
+        alias='附注',
+        default=None,
+    )
+
+
 class RetryInput(Intake):
-    '规则管理员在重试策略中核对失败类型和最大重试，由负责人执行确认策略。'
     field_1: str = Field(
         alias='失败类型',
         min_length=1,
@@ -733,6 +768,7 @@ PAYLOADS = {
     'claim': ClaimInput,
     'report': ReportInput,
     'anomaly': AnomalyInput,
+    'receipt': ReceiptInput,
     'retry': RetryInput,
     'quarantine': QuarantineInput,
     'replay': ReplayInput,

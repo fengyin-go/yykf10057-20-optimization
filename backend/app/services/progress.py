@@ -20,15 +20,26 @@ class ProgressService(BaseModuleService):
     NEGATIVE_ACTIONS = ["撤回记录"]
 
     STAGES = ["task_submitted", "claim_acquired", "rules_executing", "report_generating", "completed", "failed"]
+    TERMINAL_STAGES = ("completed", "failed")
 
     def update_pipeline_progress(
-        self, task_ref: str, stage: str, processed: int, total: int
+        self, task_ref: str, stage: str, processed: int, total: int,
+        *, released: bool | None = None,
     ) -> dict[str, Any]:
-        """更新管道执行进度。"""
+        """更新管道执行进度。
+
+        同一任务只保留一条进度记录，但“已释放给复核”的进度可以开始新一轮
+        （替代发布），此时新建一条，旧记录保留审计痕迹。
+        """
         percentage = round(processed / total * 100, 1) if total > 0 else 0
-        existing = next(
-            (p for p in store.rows(self.MODULE) if str(p.get("任务编号")) == task_ref), None
-        )
+        candidates = [
+            p for p in store.rows(self.MODULE) if str(p.get("任务编号")) == task_ref
+        ]
+        existing = None
+        for row in reversed(candidates):
+            if released is None or bool(row.get("已释放")) == released:
+                existing = row
+                break
         if existing:
             with store.edit(self.MODULE):
                 for row in store.rows(self.MODULE):
@@ -36,6 +47,8 @@ class ProgressService(BaseModuleService):
                         row["已处理行"] = str(processed)
                         row["当前阶段"] = stage
                         row["完成率"] = f"{percentage}%"
+                        row["status"] = "已确认"
+                        row["pending"] = False
                         return {"ok": True, "progress": row}
         with store.edit(self.MODULE):
             rows = store.rows(self.MODULE)
@@ -45,6 +58,8 @@ class ProgressService(BaseModuleService):
                 "已处理行": str(processed),
                 "当前阶段": stage,
                 "完成率": f"{percentage}%",
+                "失败行数": "0",
+                "已释放": False,
                 "登记编号": f"PROG-{task_ref}",
                 "负责人": "pipeline",
                 "生效版本": "1.0",
@@ -56,11 +71,48 @@ class ProgressService(BaseModuleService):
             rows.append(entry)
             return {"ok": True, "progress": entry}
 
+    def record_run_result(
+        self, task_ref: str, stage: str, processed: int, total: int,
+        failed_rows: int, *, released: bool = True,
+    ) -> dict[str, Any]:
+        """发布结束时写入本轮真实失败行数；只有真正收尾才进入终态。"""
+        result = self.update_pipeline_progress(task_ref, stage, processed, total)
+        row = result.get("progress") if result.get("ok") else None
+        if row is not None:
+            row["失败行数"] = str(failed_rows)
+            row["已释放"] = released
+            row["abnormal"] = failed_rows > 0
+        return result
+
+    def release_for_successor(self, task_ref: str) -> dict[str, Any] | None:
+        """撤销后把旧一轮进度标记为已释放，便于替代发布开启新一轮。"""
+        current = self.get_task_stage(task_ref)
+        if not current.get("found"):
+            return None
+        entry = store.find(self.MODULE, current.get("id"))
+        if entry is None:
+            return None
+        entry["已释放"] = True
+        return entry
+
+    def current_progress(self, task_ref: Any) -> dict[str, Any] | None:
+        candidates = [
+            p for p in store.rows(self.MODULE) if str(p.get("任务编号")) == str(task_ref)
+        ]
+        return candidates[-1] if candidates else None
+
     def get_task_stage(self, task_ref: str) -> dict[str, Any]:
         """获取任务当前执行阶段。"""
-        entry = next(
-            (p for p in store.rows(self.MODULE) if str(p.get("任务编号")) == task_ref), None
-        )
+        entry = self.current_progress(task_ref)
         if entry is None:
             return {"task_ref": task_ref, "stage": "unknown", "found": False}
-        return {"task_ref": task_ref, "stage": entry.get("当前阶段"), "processed": entry.get("已处理行"), "rate": entry.get("完成率"), "found": True}
+        return {
+            "task_ref": task_ref,
+            "id": entry.get("id"),
+            "stage": entry.get("当前阶段"),
+            "processed": entry.get("已处理行"),
+            "rate": entry.get("完成率"),
+            "failed_rows": entry.get("失败行数", "0"),
+            "released": bool(entry.get("已释放")),
+            "found": True,
+        }

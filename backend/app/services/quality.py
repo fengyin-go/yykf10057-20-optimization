@@ -20,8 +20,14 @@ class QualityService(BaseModuleService):
     NEGATIVE_ACTIONS = ["撤回记录"]
 
     def aggregate_pipeline_stats(self) -> dict[str, Any]:
-        """汇总全部管道执行的质量统计：通过率、异常率、隔离率。"""
-        all_reports = store.rows("report")
+        """汇总全部管道执行的质量统计：通过率、异常率、隔离率。
+
+        只统计当前有效的报告：发布中的半成品和已撤销的报告都不计入。
+        """
+        all_reports = [
+            r for r in store.rows("report")
+            if r.get("status") not in ("发布中", "已撤回")
+        ]
         total_checked = sum(
             int(r.get("校验行数", "0")) for r in all_reports
             if str(r.get("校验行数", "0")).isdigit()
@@ -38,7 +44,10 @@ class QualityService(BaseModuleService):
         anomaly_rate = round(total_failed / total_checked * 100, 2) if total_checked > 0 else 0
 
         all_tasks = store.rows("task")
-        anomaly_records = store.rows("anomaly")
+        anomaly_records = [
+            a for a in store.rows("anomaly")
+            if a.get("报告编号") in {str(r.get("id")) for r in all_reports}
+        ]
         quarantine_records = [
             r for r in store.rows("quarantine") if r.get("status") == "已确认"
         ]
@@ -58,7 +67,7 @@ class QualityService(BaseModuleService):
     def compute_report_quality(self, report_id: int) -> dict[str, Any]:
         """计算单个报告的通过率和异常率。"""
         report = store.find("report", report_id)
-        if report is None:
+        if report is None or report.get("status") == "发布中":
             return {"report_id": report_id, "found": False}
         total = int(report.get("校验行数", "0"))
         passed = int(report.get("通过行数", "0"))
@@ -71,6 +80,7 @@ class QualityService(BaseModuleService):
         ]
         return {
             "report": report,
+            "valid": report.get("status") != "已撤回",
             "total": total,
             "passed": passed,
             "failed": failed,

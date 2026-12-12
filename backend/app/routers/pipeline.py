@@ -1,15 +1,24 @@
 """校验管道端点：跨模块调度 task→claim→rule→report→anomaly，
-失败经 retry→quarantine，进度实时跟踪，质量汇总统计。"""
+失败经 retry→quarantine，进度实时跟踪，质量汇总统计。
+
+报告发布以“发布回执”为锚点：报告、异常明细、任务进度在同一事务里落库，
+回执单独持久化，中断后可用原回执继续发布，重复提交同一发布请求取回原回执。
+"""
 from __future__ import annotations
 
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.schemas import ActionResult
+from app.schemas import ActionResult, PublishPayload, RevokePayload
 from app.services import service_for
+from app.services import publish as publish_flow
 
 router = APIRouter(prefix="/api/pipeline", tags=["校验管道"])
+
+
+def _publish_failure(error: publish_flow.PublishError) -> ActionResult:
+    return ActionResult(ok=False, message=str(error), entry=error.entry)
 
 
 @router.post("/run-task")
@@ -17,112 +26,72 @@ def run_task(
     dataset_ref: str = Query(..., description="数据集编号"),
     ruleset_id: int = Query(..., ge=1, description="规则集ID"),
     node: str = Query(default="pipeline-worker", description="执行节点"),
+    request_key: str | None = Query(
+        default=None, description="发布请求编号；重复提交同一编号幂等返回原回执"
+    ),
 ) -> ActionResult:
     """
     提交校验任务并执行完整管道：
     task(提交) → claim(租约) → rule(逐条执行) → report(报告) → anomaly(异常记录)
-    失败任务记录后可在 /retry-task 重试。
+    → 发布回执。report 与 anomaly 在同一事务中落库，三处计数核对一致才可复核。
+    失败任务记录后可在 /retry-task 重试；中断后可用 /publish/resume 原回执续办。
     """
-    task_svc = service_for("task")
-    claim_svc = service_for("claim")
-    rule_svc = service_for("rule")
-    ruleset_svc = service_for("ruleset")
-    report_svc = service_for("report")
-    anomaly_svc = service_for("anomaly")
-    progress_svc = service_for("progress")
-    retry_svc = service_for("retry")
+    try:
+        result = publish_flow.publish(
+            dataset_ref=dataset_ref,
+            ruleset_id=ruleset_id,
+            request_key=request_key,
+            node=node,
+        )
+    except publish_flow.PublishError as error:
+        return _publish_failure(error)
 
-    import time
-    ts = time.strftime("%Y-%m-%d %H:%M:%S")
-
-    # 1. task：提交校验任务
-    task_entry, missing = task_svc.create_entry({
-        "数据集编号": dataset_ref,
-        "规则集编号": str(ruleset_id),
-        "提交时间": ts,
-        "优先级": "normal",
-        "登记编号": f"TASK-{dataset_ref}-{int(time.time())}",
-        "负责人": node,
-        "生效版本": "1.0",
-    })
-    if missing:
-        return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
-
-    task_id = task_entry.get("id")
-    task_ref = str(task_id)
-    # 确认任务
-    task_svc.run_action(task_id, "提交任务")
-
-    # 阶段 1
-    progress_svc.update_pipeline_progress(task_ref, "task_submitted", 1, 5)
-
-    # 2. claim：分配执行租约
-    lease = claim_svc.acquire_lease(task_ref, node)
-    if not lease.get("ok"):
-        return ActionResult(ok=False, message=f"租约分配失败: {lease.get('message')}")
-
-    # 阶段 2
-    progress_svc.update_pipeline_progress(task_ref, "claim_acquired", 2, 5)
-
-    # 3. ruleset：获取规则集编排
-    rs_info = ruleset_svc.get_ruleset_pipeline(ruleset_id)
-    if not rs_info.get("found"):
-        return ActionResult(ok=False, message=f"规则集 {ruleset_id} 不存在")
-    rule_ids = [int(r.get("id", 0)) for r in rs_info.get("rules", []) if r.get("id")]
-    if not rule_ids:
-        return ActionResult(ok=False, message="规则集中无有效规则")
-
-    # 3. rule：逐条执行规则
-    rule_results = rule_svc.execute_rule_batch(rule_ids, dataset_ref)
-
-    # 阶段 3
-    progress_svc.update_pipeline_progress(task_ref, "rules_executing", 3, 5)
-
-    # 4. report：生成校验报告
-    report_result = report_svc.generate_pipeline_report(task_ref, rule_results)
-    report_ref = str(report_result.get("report", {}).get("id", ""))
-
-    # 阶段 4
-    progress_svc.update_pipeline_progress(task_ref, "report_generating", 4, 5)
-
-    # 5. anomaly：记录异常明细
-    anomaly_result = anomaly_svc.record_pipeline_anomalies(report_ref, rule_results)
-
-    # 如果有失败，检查是否需要重试
+    failed = result.get("failed_rows", 0)
+    total = int(result["receipt"].get("校验行数", "0") or 0)
+    passed = total - failed
     retry_hint = None
-    if report_result.get("failed", 0) > 0:
-        retry_info = retry_svc.assess_retry_viability(task_ref)
+    if failed:
+        retry_info = service_for("retry").assess_retry_viability(str(result.get("task_ref")))
         retry_hint = {
             "should_retry": not retry_info.get("exceeded"),
             "retry_count": retry_info.get("retry_count"),
             "max_retry": retry_info.get("max_retry"),
         }
-
-    # 阶段 5
-    progress_svc.update_pipeline_progress(
-        task_ref,
-        "completed" if report_result.get("failed", 0) == 0 else "failed",
-        5, 5,
-    )
-
-    task_svc.mark_executed(task_id)
-
+    consistency = result.get("consistency") or {}
+    claim_rows = [
+        c for c in service_for("claim").list_entries(size=200)[0]
+        if str(c.get("任务编号")) == str(result.get("task_ref"))
+    ]
     return ActionResult(
         ok=True,
-        message=f"管道执行完成: {report_result.get('passed')}/{report_result.get('passed', 0) + report_result.get('failed', 0)} 通过",
+        message=(
+            f"发布完成: {passed}/{total} 通过，{failed} 行失败、"
+            f"{result.get('anomaly_count', 0)} 条明细"
+        ),
         entry={
-            "task_id": task_id,
-            "report": report_result,
-            "anomalies": anomaly_result.get("count", 0),
+            "task_id": int(result["task_ref"]) if str(result.get("task_ref", "")).isdigit() else result.get("task_ref"),
+            "task_ref": result.get("task_ref"),
+            "receipt": result.get("receipt"),
+            "receipt_ref": result.get("receipt_ref"),
+            "request_key": result.get("request_key"),
+            "reused": result.get("reused"),
+            "report": result.get("report"),
+            # 旧调用方按数量读取；明细列表放在 anomaly_details。
+            "anomalies": result.get("anomaly_count"),
+            "anomaly_details": result.get("anomalies"),
+            "anomaly_count": result.get("anomaly_count"),
+            "progress": result.get("progress"),
+            "consistency": consistency,
+            "reviewable": consistency.get("reviewable", False),
             "retry_hint": retry_hint,
-            "lease": lease,
+            "lease": claim_rows[-1] if claim_rows else None,
         },
     )
 
 
 @router.get("/task-status")
 def task_status(task_id: int = Query(..., ge=1, description="任务ID")) -> ActionResult:
-    """查询任务完整管道状态：进度、报告、异常、重试、隔离情况。"""
+    """查询任务完整管道状态：进度、报告、回执、异常、重试、隔离情况。"""
     task_svc = service_for("task")
     snapshot = task_svc.pipeline_snapshot(task_id)
     if not snapshot.get("found"):
@@ -157,7 +126,7 @@ def retry_task(
         progress_svc.update_pipeline_progress(task_ref, "quarantined", 5, 5)
         return ActionResult(
             ok=True,
-            message=f"重试超限，已隔离",
+            message="重试超限，已隔离",
             entry={"quarantine": iso, "retry_info": retry_info},
         )
 
@@ -199,6 +168,7 @@ def pipeline_overview() -> ActionResult:
     tasks = service_for("task").list_entries(size=200)[0]
     reports = service_for("report").list_entries(size=200)[0]
     anomalies = service_for("anomaly").list_entries(size=200)[0]
+    receipts = service_for("receipt").list_entries(size=200)[0]
     quarantines = service_for("quarantine").list_quarantined()
     retries = service_for("retry").list_entries(size=200)[0]
     rulesets = service_for("ruleset").list_entries(size=200)[0]
@@ -210,6 +180,7 @@ def pipeline_overview() -> ActionResult:
             {"stage": "rule", "entity": "校验规则", "count": len(service_for("rule").list_entries(size=200)[0])},
             {"stage": "report", "entity": "校验报告", "count": len(reports)},
             {"stage": "anomaly", "entity": "异常明细", "count": len(anomalies)},
+            {"stage": "receipt", "entity": "发布回执", "count": len(receipts)},
             {"stage": "retry", "entity": "重试策略", "count": len(retries)},
             {"stage": "quarantine", "entity": "隔离队列", "count": len(quarantines)},
             {"stage": "progress", "entity": "执行进度", "count": len(service_for("progress").list_entries(size=200)[0])},
@@ -218,31 +189,148 @@ def pipeline_overview() -> ActionResult:
         "task_count": len(tasks),
         "report_count": len(reports),
         "anomaly_count": len(anomalies),
+        "receipt_count": len(receipts),
         "quarantine_count": len(quarantines),
         "ruleset_count": len(rulesets),
     }
     return ActionResult(ok=True, message="管道全貌", entry=overview)
 
 
-@router.post("/quarantine-review")
-def quarantine_review(
-    task_id: int = Query(..., ge=1, description="隔离任务ID"),
-    action: str = Query(..., description="release 或 reject"),
-) -> ActionResult:
-    """复查隔离任务：释放回管道，或永久拒绝。"""
-    quarantine_svc = service_for("quarantine")
-    entries = [
-        q for q in quarantine_svc.list_quarantined()
-        if str(q.get("任务编号")) == str(task_id)
-    ]
-    if not entries:
-        return ActionResult(ok=False, message=f"任务 {task_id} 不在隔离队列中")
+@router.post("/publish")
+def publish_report(payload: PublishPayload) -> ActionResult:
+    """按规则执行结果发布校验报告。
 
-    entry = entries[0]
-    if action == "release":
-        quarantine_svc.run_action(entry.get("id"), "撤回记录")
-        return ActionResult(ok=True, message=f"任务 {task_id} 已从隔离中释放")
-    elif action == "reject":
-        quarantine_svc.run_action(entry.get("id"), "确认隔离")
-        return ActionResult(ok=True, message=f"任务 {task_id} 已永久隔离")
-    return ActionResult(ok=False, message=f"未知动作: {action}，可选 release/reject")
+    发布请求编号（request_key）是幂等键：重复提交同一编号取回原回执，
+    未完成的发布在原回执上续办，不会重新执行规则或重复写入异常明细。
+    """
+    try:
+        result = publish_flow.publish(
+            dataset_ref=payload.dataset_ref,
+            ruleset_id=payload.ruleset_id,
+            request_key=payload.request_key,
+            node=payload.node,
+            rule_results=payload.rule_results,
+            replaces_receipt_ref=payload.replaces_receipt_ref,
+            original_report_ref=payload.original_report_ref,
+            original_task_ref=payload.original_task_ref,
+        )
+    except publish_flow.PublishError as error:
+        return _publish_failure(error)
+    return ActionResult(
+        ok=True,
+        message="发布完成" if result.get("consistency", {}).get("consistent") else "发布未完成",
+        entry=result,
+    )
+
+
+@router.post("/publish/resume")
+def resume_publish(
+    receipt_ref: str = Query(..., description="发布回执编号（回执 id 或 发布请求编号）"),
+) -> ActionResult:
+    """用原发布回执继续未完成的发布。
+
+    只读取回执中冻结的执行结果，不重新执行规则；恢复结束后报告、明细与
+    任务进度逐项一致，回执保持原编号。
+    """
+    try:
+        result = publish_flow.resume(receipt_ref)
+    except publish_flow.PublishError as error:
+        return _publish_failure(error)
+    return ActionResult(ok=True, message="发布已恢复", entry=result)
+
+
+@router.post("/publish/revoke")
+def revoke_publish(payload: RevokePayload) -> ActionResult:
+    """用同一发布回执撤销原发布。
+
+    原报告及其明细仍按原报告编号回查，但不再进入导出入口、不再计入有效统计。
+    撤销后的回执可用于发起替代发布。
+    """
+    try:
+        result = publish_flow.revoke(payload.receipt_ref, payload.remark or "")
+    except publish_flow.PublishError as error:
+        return _publish_failure(error)
+    return ActionResult(ok=True, message="原发布已撤销", entry=result)
+
+
+@router.post("/publish/replace")
+def replace_publish(payload: PublishPayload) -> ActionResult:
+    """对已撤销的回执发起替代发布；报告中记录被替代的回执。"""
+    if not payload.replaces_receipt_ref:
+        return ActionResult(ok=False, message="替代发布必须提供 replaces_receipt_ref")
+    try:
+        result = publish_flow.publish(
+            dataset_ref=payload.dataset_ref,
+            ruleset_id=payload.ruleset_id,
+            request_key=payload.request_key,
+            node=payload.node,
+            rule_results=payload.rule_results,
+            replaces_receipt_ref=payload.replaces_receipt_ref,
+            original_report_ref=payload.original_report_ref,
+            original_task_ref=payload.original_task_ref,
+        )
+    except publish_flow.PublishError as error:
+        return _publish_failure(error)
+    return ActionResult(ok=True, message="替代发布完成", entry=result)
+
+
+@router.get("/publish/receipt")
+def receipt_detail(
+    receipt_ref: str = Query(..., description="回执编号、id 或发布请求编号"),
+) -> ActionResult:
+    """查询原发布回执（持久可查），并给出报告/明细/进度的逐项核对。"""
+    receipt_svc = service_for("receipt")
+    receipt = receipt_svc.resolve(receipt_ref)
+    if receipt is None:
+        return ActionResult(ok=False, message=f"发布回执 {receipt_ref} 不存在")
+    return ActionResult(
+        ok=True,
+        message="查询成功",
+        entry={
+            "receipt": receipt,
+            "consistency": publish_flow.consistency(receipt),
+        },
+    )
+
+
+@router.get("/report-check")
+def report_check(
+    report_ref: int = Query(..., ge=1, description="报告编号"),
+) -> ActionResult:
+    """复核视图：报告、异常明细、任务进度逐项核对；未完整发布时明细为空。"""
+    report_svc = service_for("report")
+    anomaly_svc = service_for("anomaly")
+    receipt_svc = service_for("receipt")
+    progress_svc = service_for("progress")
+
+    report = report_svc.get_entry(report_ref)
+    if report is None:
+        return ActionResult(ok=False, message=f"报告 {report_ref} 不存在或尚未完整发布")
+    details = anomaly_svc.visible_anomalies_for_report(report_ref)
+    receipt = receipt_svc.resolve(report.get("发布回执编号")) if report.get("发布回执编号") else None
+    progress = progress_svc.current_progress(report.get("任务编号"))
+    failed_rows = int(report.get("失败行数", "0") or 0)
+    checks = {
+        "report_finalized": report.get("status") in ("已确认", "已撤回"),
+        "detail_count_match": len(details) == int(report.get("异常明细数", "0") or 0),
+        "failed_rows_match": (
+            failed_rows == 0
+            or len({str(d.get("行号")) for d in details}) == failed_rows
+        ),
+        "progress_terminal": bool(
+            progress and progress.get("当前阶段") in ("completed", "failed")
+        ),
+        "receipt_found": receipt is not None,
+    }
+    return ActionResult(
+        ok=True,
+        message="复核视图",
+        entry={
+            "report": report,
+            "anomalies": details,
+            "receipt": receipt,
+            "progress": progress,
+            "checks": checks,
+            "reviewable": report.get("可复核", False) and all(checks.values()),
+        },
+    )
